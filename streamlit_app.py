@@ -21,6 +21,33 @@ def load_model():
     tokenizer = PreTrainedTokenizerFast(tokenizer_file=tok_path)
     return session, tokenizer
 
+def sample_next_token(logits, seen_tokens, temperature=0.7, top_p=0.9, repetition_penalty=1.18):
+    logits = logits.astype(np.float64).copy()
+
+    # 1. Apply repetition penalty to tokens already generated
+    for tok_id in set(seen_tokens):
+        if logits[tok_id] > 0:
+            logits[tok_id] /= repetition_penalty
+        else:
+            logits[tok_id] *= repetition_penalty
+
+    # 2. Apply temperature
+    logits = logits / max(temperature, 1e-5)
+    logits -= np.max(logits)
+    probs = np.exp(logits)
+    probs /= np.sum(probs)
+
+    # 3. Top-P (nucleus) filtering
+    sorted_idx = np.argsort(probs)[::-1]
+    sorted_probs = probs[sorted_idx]
+    cum_probs = np.cumsum(sorted_probs)
+    cutoff = int(np.searchsorted(cum_probs, top_p)) + 1
+    top_idx = sorted_idx[:cutoff]
+    top_probs = probs[top_idx]
+    top_probs /= np.sum(top_probs)
+
+    return int(np.random.choice(top_idx, p=top_probs))
+
 session, tokenizer = load_model()
 
 if "messages" not in st.session_state:
@@ -40,13 +67,11 @@ if prompt := st.chat_input("Ask Kyomu something..."):
             formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
             input_ids = tokenizer.encode(formatted, add_special_tokens=False)
             eos_id = tokenizer.convert_tokens_to_ids("<|endoftext|>")
-            user_id = tokenizer.convert_tokens_to_ids("<|user|>")
+            user_id = tokenizer.convert_tokens_to_id("<|user|>")
 
-            # Initialize empty KV cache: [24 layers, batch=1, kv_heads=4, past_seq=0, head_dim=64]
             past_keys = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
             past_values = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
 
-            # Prefill pass with full prompt
             cur_ids = np.array([input_ids], dtype=np.int64)
             generated_ids = []
 
@@ -60,13 +85,12 @@ if prompt := st.chat_input("Ask Kyomu something..."):
                     },
                 )
                 logits, past_keys, past_values = outputs[0], outputs[1], outputs[2]
-                next_token = int(np.argmax(logits[0, -1, :]))
+                next_token = sample_next_token(logits[0, -1, :], generated_ids)
 
                 if next_token in (eos_id, user_id):
                     break
 
                 generated_ids.append(next_token)
-                # Next step only feeds the single newly generated token using KV cache!
                 cur_ids = np.array([[next_token]], dtype=np.int64)
 
             reply = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
