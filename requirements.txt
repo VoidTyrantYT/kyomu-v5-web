@@ -1,5 +1,6 @@
 streamlit
 onnxruntime
 tokenizers
+transformers
 numpy
 huggingface_hub
