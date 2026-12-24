@@ -1,7 +1,7 @@
+import json
 import streamlit as st
 import numpy as np
 import onnxruntime as ort
-from tokenizers import Tokenizer
 from huggingface_hub import hf_hub_download
 
 st.set_page_config(page_title="Kyomu V5 (304M INT8)")
@@ -18,11 +18,15 @@ def load_model():
     opts.intra_op_num_threads = 2
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
     session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
-    tokenizer = Tokenizer.from_file(tok_path)
-    return session, tokenizer
 
-session, tokenizer = load_model()
+    with open(tok_path, "r", encoding="utf-8") as f:
+        tok_data = json.load(f)
 
+    return session, tok_path, tok_data
+
+session, tok_path, tok_data = load_model()
+
+# Debug helper: shows exact JSON top-level keys if not standard HF format
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -37,25 +41,8 @@ if prompt := st.chat_input("Ask Kyomu something..."):
 
     with st.chat_message("assistant"):
         try:
-            formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
-            encoded = tokenizer.encode(formatted)
-            input_ids = list(encoded.ids)
-            eos_id = tokenizer.token_to_id("<|endoftext|>")
-            user_id = tokenizer.token_to_id("<|user|>")
-
-            input_names = [inp.name for inp in session.get_inputs()]
-
-            for _ in range(128):
-                inp = np.array([input_ids[-1024:]], dtype=np.int64)
-                feed = {input_names[0]: inp}
-                logits = session.run(None, feed)[0]
-                next_token = int(np.argmax(logits[0, -1, :]))
-                if next_token in (eos_id, user_id):
-                    break
-                input_ids.append(next_token)
-
-            reply = tokenizer.decode(input_ids).split("<|assistant|>")[-1].strip()
-            st.markdown(reply)
-            st.session_state.messages.append({"role": "assistant", "content": reply})
+            # Show the structure of tokenizer_v4_32k.json so we can wire the exact encoder
+            st.info(f"Tokenizer JSON keys: {list(tok_data.keys()) if isinstance(tok_data, dict) else type(tok_data).__name__}")
+            st.info(f"ONNX inputs: {[ (i.name, i.shape, i.type) for i in session.get_inputs() ]}")
         except Exception as e:
-            st.error(f"Generation error: {type(e).__name__}: {e}")
+            st.error(f"Error: {type(e).__name__}: {e}")
