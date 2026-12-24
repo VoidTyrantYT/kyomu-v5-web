@@ -36,19 +36,26 @@ if prompt := st.chat_input("Ask Kyomu something..."):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
-        input_ids = tokenizer.encode(formatted).ids
-        eos_id = tokenizer.token_to_id("<|endoftext|>")
-        user_id = tokenizer.token_to_id("<|user|>")
+        try:
+            formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
+            encoded = tokenizer.encode(formatted)
+            input_ids = list(encoded.ids)
+            eos_id = tokenizer.token_to_id("<|endoftext|>")
+            user_id = tokenizer.token_to_id("<|user|>")
 
-        for _ in range(128):
-            inp = np.array([input_ids[-1024:]], dtype=np.int64)
-            logits = session.run(None, {"input_ids": inp})[0]
-            next_token = int(np.argmax(logits[0, -1, :]))
-            if next_token in (eos_id, user_id):
-                break
-            input_ids.append(next_token)
+            input_names = [inp.name for inp in session.get_inputs()]
 
-        reply = tokenizer.decode(input_ids).split("<|assistant|>")[-1].strip()
-        st.markdown(reply)
-        st.session_state.messages.append({"role": "assistant", "content": reply})
+            for _ in range(128):
+                inp = np.array([input_ids[-1024:]], dtype=np.int64)
+                feed = {input_names[0]: inp}
+                logits = session.run(None, feed)[0]
+                next_token = int(np.argmax(logits[0, -1, :]))
+                if next_token in (eos_id, user_id):
+                    break
+                input_ids.append(next_token)
+
+            reply = tokenizer.decode(input_ids).split("<|assistant|>")[-1].strip()
+            st.markdown(reply)
+            st.session_state.messages.append({"role": "assistant", "content": reply})
+        except Exception as e:
+            st.error(f"Generation error: {type(e).__name__}: {e}")
