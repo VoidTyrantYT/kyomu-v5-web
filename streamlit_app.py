@@ -1,97 +1,305 @@
+
 import streamlit as st
 import numpy as np
 import onnxruntime as ort
 from transformers import PreTrainedTokenizerFast
 from huggingface_hub import hf_hub_download
 
-st.set_page_config(page_title="Kyomu V5 (304M INT8)")
-st.title("Kyomu V5 (304M INT8)")
+# ---------------- CONFIG ----------------
+
+REPO_ID = "KyomuAI/KYOMU"
+MODEL_FILE = "kyomu_v5_304m_int8.onnx"
+TOKENIZER_FILE = "tokenizer_v4_32k.json"
+
+MAX_NEW_TOKENS = 160
+NUM_LAYERS = 24
+NUM_HEADS = 4
+HEAD_DIM = 64
+
+st.set_page_config(
+    page_title="KYOMU V5",
+    page_icon="🤖",
+    layout="centered"
+)
+
+st.title("🤖 KYOMU V5")
+st.caption("304M Parameters | INT8 | ONNX Runtime")
+
+
+# ---------------- LOAD MODEL ----------------
 
 @st.cache_resource
 def load_model():
-    repo_id = "KyomuAI/KYOMU"
-    hf_token = st.secrets["HF_TOKEN"]
-    model_path = hf_hub_download(repo_id=repo_id, filename="kyomu_v5_304m_int8.onnx", token=hf_token)
-    tok_path = hf_hub_download(repo_id=repo_id, filename="tokenizer_v4_32k.json", token=hf_token)
 
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 2
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
-    session = ort.InferenceSession(model_path, sess_options=opts, providers=["CPUExecutionProvider"])
-    tokenizer = PreTrainedTokenizerFast(tokenizer_file=tok_path)
-    return session, tokenizer
+    hf_token = st.secrets.get("HF_TOKEN")
 
-def sample_next_token(logits, seen_tokens, temperature=0.7, top_p=0.9, repetition_penalty=1.18):
+    model_path = hf_hub_download(
+        repo_id=REPO_ID,
+        filename=MODEL_FILE,
+        token=hf_token
+    )
+
+    tokenizer_path = hf_hub_download(
+        repo_id=REPO_ID,
+        filename=TOKENIZER_FILE,
+        token=hf_token
+    )
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = (
+        ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    )
+
+    session = ort.InferenceSession(
+        model_path,
+        sess_options=options,
+        providers=["CPUExecutionProvider"]
+    )
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_file=tokenizer_path
+    )
+
+    vocab = tokenizer.get_vocab()
+
+    eos_id = vocab.get("<|endoftext|>")
+    user_id = vocab.get("<|user|>")
+
+    if eos_id is None:
+        eos_id = tokenizer.eos_token_id
+
+    if eos_id is None:
+        raise ValueError("EOS token not found in tokenizer.")
+
+    if user_id is None:
+        raise ValueError("User special token not found in vocabulary.")
+
+    return session, tokenizer, eos_id, user_id
+
+
+# ---------------- SAMPLING ----------------
+
+def sample_next_token(
+    logits,
+    seen_tokens,
+    temperature=0.7,
+    top_p=0.9,
+    repetition_penalty=1.18
+):
+
     logits = logits.astype(np.float64).copy()
 
-    for tok_id in set(seen_tokens):
-        if logits[tok_id] > 0:
-            logits[tok_id] /= repetition_penalty
-        else:
-            logits[tok_id] *= repetition_penalty
+    if repetition_penalty > 1:
+        for token_id in set(seen_tokens):
+            if 0 <= token_id < len(logits):
+                if logits[token_id] > 0:
+                    logits[token_id] /= repetition_penalty
+                else:
+                    logits[token_id] *= repetition_penalty
 
-    logits = logits / max(temperature, 1e-5)
+    logits /= max(temperature, 1e-5)
+
     logits -= np.max(logits)
-    probs = np.exp(logits)
-    probs /= np.sum(probs)
 
-    sorted_idx = np.argsort(probs)[::-1]
-    sorted_probs = probs[sorted_idx]
-    cum_probs = np.cumsum(sorted_probs)
-    cutoff = int(np.searchsorted(cum_probs, top_p)) + 1
-    top_idx = sorted_idx[:cutoff]
-    top_probs = probs[top_idx]
-    top_probs /= np.sum(top_probs)
+    probabilities = np.exp(logits)
+    probabilities /= probabilities.sum()
 
-    return int(np.random.choice(top_idx, p=top_probs))
+    sorted_indices = np.argsort(probabilities)[::-1]
 
-session, tokenizer = load_model()
+    sorted_probs = probabilities[sorted_indices]
+    cumulative_probs = np.cumsum(sorted_probs)
+
+    cutoff = np.searchsorted(cumulative_probs, top_p) + 1
+
+    selected_indices = sorted_indices[:cutoff]
+    selected_probs = probabilities[selected_indices]
+
+    selected_probs /= selected_probs.sum()
+
+    return int(
+        np.random.choice(selected_indices, p=selected_probs)
+    )
+
+
+# ---------------- GENERATION ----------------
+
+def generate(
+    session,
+    tokenizer,
+    eos_id,
+    user_id,
+    prompt,
+    temperature,
+    top_p,
+    repetition_penalty
+):
+
+    formatted_prompt = (
+        f"<|user|>\n{prompt}\n<|assistant|>\n"
+    )
+
+    input_ids = tokenizer.encode(
+        formatted_prompt,
+        add_special_tokens=False
+    )
+
+    if not input_ids:
+        raise ValueError("Prompt produced no tokens.")
+
+    past_keys = np.zeros(
+        (NUM_LAYERS, 1, NUM_HEADS, 0, HEAD_DIM),
+        dtype=np.float32
+    )
+
+    past_values = np.zeros(
+        (NUM_LAYERS, 1, NUM_HEADS, 0, HEAD_DIM),
+        dtype=np.float32
+    )
+
+    current_ids = np.array(
+        [input_ids],
+        dtype=np.int64
+    )
+
+    generated_ids = []
+    seen_tokens = list(input_ids)
+
+    for _ in range(MAX_NEW_TOKENS):
+
+        outputs = session.run(
+            None,
+            {
+                "input_ids": current_ids,
+                "past_keys": past_keys,
+                "past_values": past_values
+            }
+        )
+
+        logits = outputs[0]
+        past_keys = outputs[1]
+        past_values = outputs[2]
+
+        next_token = sample_next_token(
+            logits[0, -1, :],
+            seen_tokens,
+            temperature,
+            top_p,
+            repetition_penalty
+        )
+
+        if next_token in (eos_id, user_id):
+            break
+
+        generated_ids.append(next_token)
+        seen_tokens.append(next_token)
+
+        current_ids = np.array(
+            [[next_token]],
+            dtype=np.int64
+        )
+
+    return tokenizer.decode(
+        generated_ids,
+        skip_special_tokens=True
+    ).strip()
+
+
+# ---------------- APPLICATION ----------------
+
+try:
+
+    session, tokenizer, eos_id, user_id = load_model()
+
+    st.success("KYOMU V5 loaded successfully.")
+
+except Exception as error:
+
+    st.error(
+        f"Model loading failed: {type(error).__name__}: {error}"
+    )
+
+    st.stop()
+
+
+# ---------------- SETTINGS ----------------
+
+with st.sidebar:
+
+    st.header("Generation Settings")
+
+    temperature = st.slider(
+        "Temperature",
+        0.1, 1.5, 0.7, 0.05
+    )
+
+    top_p = st.slider(
+        "Top-P",
+        0.1, 1.0, 0.9, 0.05
+    )
+
+    repetition_penalty = st.slider(
+        "Repetition Penalty",
+        1.0, 2.0, 1.18, 0.02
+    )
+
+    if st.button("Clear Conversation"):
+        st.session_state.messages = []
+        st.rerun()
+
+
+# ---------------- CHAT HISTORY ----------------
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.markdown(msg["content"])
 
-if prompt := st.chat_input("Ask Kyomu something..."):
-    st.session_state.messages.append({"role": "user", "content": prompt})
+for message in st.session_state.messages:
+
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+
+# ---------------- CHAT INPUT ----------------
+
+if prompt := st.chat_input("Ask KYOMU anything..."):
+
+    st.session_state.messages.append(
+        {"role": "user", "content": prompt}
+    )
+
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        try:
-            formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
-            input_ids = tokenizer.encode(formatted, add_special_tokens=False)
-            eos_id = tokenizer.convert_tokens_to_ids("<|endoftext|>")
-            user_id = tokenizer.convert_tokens_to_ids("<|user|>")
 
-            past_keys = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
-            past_values = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
+        with st.spinner("KYOMU is thinking..."):
 
-            cur_ids = np.array([input_ids], dtype=np.int64)
-            generated_ids = []
+            try:
 
-            for _ in range(160):
-                outputs = session.run(
-                    None,
-                    {
-                        "input_ids": cur_ids,
-                        "past_keys": past_keys,
-                        "past_values": past_values,
-                    },
+                reply = generate(
+                    session,
+                    tokenizer,
+                    eos_id,
+                    user_id,
+                    prompt,
+                    temperature,
+                    top_p,
+                    repetition_penalty
                 )
-                logits, past_keys, past_values = outputs[0], outputs[1], outputs[2]
-                next_token = sample_next_token(logits[0, -1, :], generated_ids)
 
-                if next_token in (eos_id, user_id):
-                    break
+                if not reply:
+                    reply = "I couldn't generate a response. Please try again."
 
-                generated_ids.append(next_token)
-                cur_ids = np.array([[next_token]], dtype=np.int64)
+                st.markdown(reply)
 
-            reply = tokenizer.decode(generated_ids, skip_special_tokens=True).strip()
-            st.markdown(reply if reply else "...")
-            st.session_state.messages.append({"role": "assistant", "content": reply})
-        except Exception as e:
-            st.error(f"Generation error: {type(e).__name__}: {e}")
+                st.session_state.messages.append(
+                    {"role": "assistant", "content": reply}
+                )
+
+            except Exception as error:
+
+                st.error(
+                    f"Generation error: {type(error).__name__}: {error}"
+                )
