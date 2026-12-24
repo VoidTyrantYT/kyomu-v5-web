@@ -24,20 +24,17 @@ def load_model():
 def sample_next_token(logits, seen_tokens, temperature=0.7, top_p=0.9, repetition_penalty=1.18):
     logits = logits.astype(np.float64).copy()
 
-    # 1. Apply repetition penalty to tokens already generated
     for tok_id in set(seen_tokens):
         if logits[tok_id] > 0:
             logits[tok_id] /= repetition_penalty
         else:
             logits[tok_id] *= repetition_penalty
 
-    # 2. Apply temperature
     logits = logits / max(temperature, 1e-5)
     logits -= np.max(logits)
     probs = np.exp(logits)
     probs /= np.sum(probs)
 
-    # 3. Top-P (nucleus) filtering
     sorted_idx = np.argsort(probs)[::-1]
     sorted_probs = probs[sorted_idx]
     cum_probs = np.cumsum(sorted_probs)
@@ -67,7 +64,7 @@ if prompt := st.chat_input("Ask Kyomu something..."):
             formatted = f"<|user|>{prompt}<|endoftext|><|assistant|>"
             input_ids = tokenizer.encode(formatted, add_special_tokens=False)
             eos_id = tokenizer.convert_tokens_to_ids("<|endoftext|>")
-            user_id = tokenizer.convert_tokens_to_id("<|user|>")
+            user_id = tokenizer.convert_tokens_to_ids("<|user|>")
 
             past_keys = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
             past_values = np.zeros((24, 1, 4, 0, 64), dtype=np.float32)
