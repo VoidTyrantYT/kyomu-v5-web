@@ -1,4 +1,3 @@
-
 import streamlit as st
 import numpy as np
 import onnxruntime as ort
@@ -11,7 +10,7 @@ REPO_ID = "KyomuAI/KYOMU"
 MODEL_FILE = "kyomu_v5_304m_int8.onnx"
 TOKENIZER_FILE = "tokenizer_v4_32k.json"
 
-MAX_NEW_TOKENS = 160
+MAX_NEW_TOKENS = 60
 NUM_LAYERS = 24
 NUM_HEADS = 4
 HEAD_DIM = 64
@@ -84,9 +83,9 @@ def load_model():
 def sample_next_token(
     logits,
     seen_tokens,
-    temperature=0.7,
+    temperature=0.3,
     top_p=0.9,
-    repetition_penalty=1.18
+    repetition_penalty=1.16
 ):
 
     logits = logits.astype(np.float64).copy()
@@ -136,9 +135,7 @@ def generate(
     repetition_penalty
 ):
 
-    formatted_prompt = (
-        f"<|user|>\n{prompt}\n<|assistant|>\n"
-    )
+    formatted_prompt = f"<|user|>{prompt}<|endoftext|><|assistant|>"
 
     input_ids = tokenizer.encode(
         formatted_prompt,
@@ -231,7 +228,7 @@ with st.sidebar:
 
     temperature = st.slider(
         "Temperature",
-        0.1, 1.5, 0.7, 0.05
+        0.1, 1.5, 0.3, 0.05
     )
 
     top_p = st.slider(
@@ -241,7 +238,7 @@ with st.sidebar:
 
     repetition_penalty = st.slider(
         "Repetition Penalty",
-        1.0, 2.0, 1.18, 0.02
+        1.0, 2.0, 1.16, 0.02
     )
 
     if st.button("Clear Conversation"):
